@@ -1,6 +1,7 @@
-"""[INSIEME] Pulizia e campionamento dei dataset reali senza data leakage."""
+"""[INSIEME] Pulizia e campionamento dei 2 dataset reali senza data/target leakage."""
 
 from pathlib import Path
+import numpy as np
 import pandas as pd
 
 SMART_COLUMNS_MAP = {
@@ -36,13 +37,7 @@ def prepare_smart_dataset(
         ]
 
     usecols = list(SMART_COLUMNS_MAP.keys())
-    frames = []
-    for path in raw_files:
-        if Path(path).exists():
-            print(f"Lettura {path}...")
-            df_part = pd.read_csv(path, usecols=usecols)
-            frames.append(df_part)
-
+    frames = [pd.read_csv(p, usecols=usecols) for p in raw_files if Path(p).exists()]
     if not frames:
         raise FileNotFoundError("Nessun CSV BackBlaze trovato in data/raw/.")
 
@@ -50,59 +45,94 @@ def prepare_smart_dataset(
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df.sort_values("date")
 
-    # Identifica i dischi fisici unici che hanno avuto almeno un guasto
-    failed_serials = set(df.loc[df["failure"] == 1, "serial_number"].unique())
-
     # 1 sola fotografia per disco fisico (evita data leakage tra train e test)
-    df_failed = (
-        df[df["failure"] == 1]
-        .drop_duplicates(subset=["serial_number"], keep="last")
-        .copy()
-    )
-    df_healthy = (
-        df[~df["serial_number"].isin(failed_serials)]
-        .drop_duplicates(subset=["serial_number"], keep="last")
-        .copy()
+    failed_serials = set(df.loc[df["failure"] == 1, "serial_number"].unique())
+    df_failed = df[df["failure"] == 1].drop_duplicates(subset=["serial_number"], keep="last")
+    df_healthy = df[~df["serial_number"].isin(failed_serials)].drop_duplicates(
+        subset=["serial_number"], keep="last"
     )
 
-    print(
-        f"Dischi fisici unici trovati -> Guasti: {len(df_failed)} | Sani: {len(df_healthy)}"
-    )
-
-    # Rimozione righe con valori mancanti nelle feature selezionate
     feature_cols = [
         c for c in SMART_COLUMNS_MAP.values() if c not in {"date", "serial_number", "failure"}
     ]
     df_failed = df_failed.dropna(subset=feature_cols)
     df_healthy = df_healthy.dropna(subset=feature_cols)
 
-    # Campionamento controllato (veloce anche per il reasoner OWL)
-    n_fail = min(len(df_failed), max_per_class)
-    n_ok = min(len(df_healthy), max_per_class)
-    sample_failed = df_failed.sample(n=n_fail, random_state=random_state)
-    sample_healthy = df_healthy.sample(n=n_ok, random_state=random_state)
+    sample_failed = df_failed.sample(n=min(len(df_failed), max_per_class), random_state=random_state)
+    sample_healthy = df_healthy.sample(n=min(len(df_healthy), max_per_class), random_state=random_state)
 
     clean_df = (
         pd.concat([sample_failed, sample_healthy], ignore_index=True)
         .sample(frac=1.0, random_state=random_state)
-        .reset_index(drop=True)
+        .reset_index(drop=True)[feature_cols + ["failure"]]
     )
-
-    # Non teniamo date e serial_number nelle feature finali di addestramento
-    clean_df = clean_df[feature_cols + ["failure"]]
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     clean_df.to_csv(out, index=False)
-
-    print(f"\nSalvato dataset pulito in: {out} ({out.stat().st_size / 1024:.1f} KB)")
-    print("Distribuzione finale target:", clean_df["failure"].value_counts().to_dict())
-    print("\nStatistiche sintetiche (mediana e max) per tarare le soglie OWL/SWRL:")
-    summary = clean_df.groupby("failure")[feature_cols].agg(["median", "max"]).T
-    print(summary.to_string())
-
+    print(f"[Dataset 1] Salvato {out} ({out.stat().st_size / 1024:.1f} KB) | target: {clean_df['failure'].value_counts().to_dict()}")
     return clean_df
+
+
+def prepare_ai4i_dataset(
+    raw_file: str = "data/raw/ai4i_predictive_maintenance.csv",
+    output_path: str = "data/processed/machine_telemetry_clean.csv",
+    max_healthy: int = 1000,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    if not Path(raw_file).exists():
+        raise FileNotFoundError(f"File non trovato: {raw_file}")
+
+    df = pd.read_csv(raw_file)
+
+    # Rimozione duplicati per Product ID (se presenti)
+    if "Product ID" in df.columns:
+        df = df.drop_duplicates(subset=["Product ID"], keep="last")
+
+    # Mappatura pulita dei soli sensori grezzi (ESCLUSI UDI, Product ID e flag TWF/HDF/PWF/OSF/RNF per evitare target leakage)
+    quality_map = {"L": 0, "M": 1, "H": 2}
+    clean = pd.DataFrame({
+        "quality_tier": df["Type"].map(quality_map),
+        "air_temp_c": (df["Air temperature [K]"] - 273.15).round(2),
+        "process_temp_c": (df["Process temperature [K]"] - 273.15).round(2),
+        "rotational_speed_rpm": df["Rotational speed [rpm]"],
+        "torque_nm": df["Torque [Nm]"],
+        "tool_wear_min": df["Tool wear [min]"],
+        "failure": df["Machine failure"].astype(int),
+    }).dropna()
+
+    df_failed = clean[clean["failure"] == 1]
+    df_healthy = clean[clean["failure"] == 0]
+
+    sample_healthy = df_healthy.sample(n=min(len(df_healthy), max_healthy), random_state=random_state)
+    final_df = (
+        pd.concat([df_failed, sample_healthy], ignore_index=True)
+        .sample(frac=1.0, random_state=random_state)
+        .reset_index(drop=True)
+    )
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    final_df.to_csv(out, index=False)
+
+    print(f"\n[Dataset 2] Salvato {out} ({out.stat().st_size / 1024:.1f} KB) | target: {final_df['failure'].value_counts().to_dict()}")
+
+    # Statistiche esplorative (inclusi indicatori fisici calcolati SOLO per tarare le soglie OWL/SWRL)
+    diag = final_df.copy()
+    diag["temp_diff_c"] = (diag["process_temp_c"] - diag["air_temp_c"]).round(2)
+    diag["power_w"] = (diag["torque_nm"] * diag["rotational_speed_rpm"] * 2 * np.pi / 60).round(1)
+    diag["wear_torque_product"] = (diag["tool_wear_min"] * diag["torque_nm"]).round(1)
+
+    cols = [
+        "air_temp_c", "process_temp_c", "temp_diff_c",
+        "rotational_speed_rpm", "torque_nm", "power_w",
+        "tool_wear_min", "wear_torque_product",
+    ]
+    print("\nStatistiche sintetiche Dataset 2 (min, mediana, max) per tarare le soglie OWL/SWRL:")
+    print(diag.groupby("failure")[cols].agg(["min", "median", "max"]).T.to_string())
+    return final_df
 
 
 if __name__ == "__main__":
     prepare_smart_dataset()
+    prepare_ai4i_dataset()
