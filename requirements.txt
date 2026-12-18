@@ -1,0 +1,9 @@
+owlready2
+scikit-learn
+imbalanced-learn
+pgmpy
+pandas
+numpy
+scipy
+networkx
+matplotlib
